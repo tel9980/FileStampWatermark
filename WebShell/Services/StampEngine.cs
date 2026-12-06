@@ -434,7 +434,8 @@ namespace PDFQFZ.WPF.Services
         /// transparentBoxes 收带 /SMask 的图：覆盖判定要跳过它们（保持 V1.1.1.6 行为），
         /// 遮挡判定要用它们（带 SMask 的图也可能是不透明的，宁可多判不漏判）。</summary>
         private static void CollectPageImageBoxes(PdfReader reader, int page,
-            List<iTextSharp.text.Rectangle> opaqueBoxes, List<iTextSharp.text.Rectangle> transparentBoxes)
+            List<iTextSharp.text.Rectangle> opaqueBoxes, List<iTextSharp.text.Rectangle> transparentBoxes,
+            bool[] sawOpaquePaint)
         {
             try
             {
@@ -448,18 +449,19 @@ namespace PDFQFZ.WPF.Services
                 int rot = reader.GetPageRotation(page);
                 if (rot == 90 || rot == 270) { pw = psz.Height; ph = psz.Width; }
                 CollectImageBoxesFromContent(content, FindPageResources(pageDict),
-                    new float[] { 1f, 0f, 0f, 1f, 0f, 0f }, pw, ph, opaqueBoxes, transparentBoxes, 0);
+                    new float[] { 1f, 0f, 0f, 1f, 0f, 0f }, pw, ph, opaqueBoxes, transparentBoxes, sawOpaquePaint, 0);
             }
             catch { }
         }
 
         /// <summary>V1.1.1.14：扫内容流，跟踪 q/Q 栈与 cm，遇到 Do 时按 XObject 类型分别处理
         /// （/Image → 记包围盒；/Form → 矩阵复合后递归）。内联图片 BI...ID...EI 整体跳过。
-        /// 另外记"大面积填充矩形"（≥ 页面 10%）：白底块/贴图底衬同样会把下层章盖掉，
-        /// 只是它们不是图片，光看 XObject 抓不到。</summary>
+        /// 另外记"填充矩形"：白底块/贴图底衬同样会把下层章盖掉，只是它们不是图片，光看 XObject 抓不到。
+        /// sawOpaquePaint 输出"这一页存在任何可能不透明覆盖物"，供 PageIsTextOnly 做准入判断。</summary>
         private static void CollectImageBoxesFromContent(byte[] content, PdfDictionary res, float[] baseCtm,
             float pageW, float pageH,
-            List<iTextSharp.text.Rectangle> opaqueBoxes, List<iTextSharp.text.Rectangle> transparentBoxes, int depth)
+            List<iTextSharp.text.Rectangle> opaqueBoxes, List<iTextSharp.text.Rectangle> transparentBoxes,
+            bool[] sawOpaquePaint, int depth)
         {
             if (content == null || content.Length == 0 || depth > 8) return;
 
@@ -468,7 +470,10 @@ namespace PDFQFZ.WPF.Services
             var operands = new System.Collections.Generic.List<float>(8);
             var pendingRects = new List<iTextSharp.text.Rectangle>();
             string lastName = null; // 最近读到的名称（/Im0 Do 的 "Im0"）
-            float bigRectArea = pageW * pageH * 0.10f;
+            // V1.1.1.15：填充矩形"够大"的门槛降到页面 2.5%（≈A4 上 40×40mm）——
+            // 再小的一块也可能正好盖住半枚章，故所有填充矩形都进 opaqueBoxes 供"章框相交"精判，
+            // 只有达到这个面积的才把整页判成"非纯文字页"。
+            float bigRectArea = pageW * pageH * 0.025f;
 
             int i = 0, n = content.Length;
             while (i < n)
@@ -591,6 +596,7 @@ namespace PDFQFZ.WPF.Services
                             {
                                 bool hasMask = stm.GetAsDict(PdfName.SMASK) != null || stm.GetAsStream(PdfName.SMASK) != null;
                                 AddUnitSquareBox(ctm, hasMask ? transparentBoxes : opaqueBoxes);
+                                MarkOpaquePaint(sawOpaquePaint);
                             }
                             else if (PdfName.FORM.Equals(sub))
                             {
@@ -605,7 +611,7 @@ namespace PDFQFZ.WPF.Services
                                 if (childContent != null && childContent.Length > 0)
                                 {
                                     CollectImageBoxesFromContent(childContent, childRes, childCtm,
-                                        pageW, pageH, opaqueBoxes, transparentBoxes, depth + 1);
+                                        pageW, pageH, opaqueBoxes, transparentBoxes, sawOpaquePaint, depth + 1);
                                 }
                             }
                         }
@@ -628,10 +634,16 @@ namespace PDFQFZ.WPF.Services
                             for (int k = 0; k < pendingRects.Count; k++)
                             {
                                 var rb = pendingRects[k];
-                                if (rb.Width * rb.Height >= bigRectArea) opaqueBoxes.Add(rb);
+                                opaqueBoxes.Add(rb); // 全部入列：由 StampBoxHitByImage 按"是否真压在章框上"精判
+                                if (rb.Width * rb.Height >= bigRectArea) MarkOpaquePaint(sawOpaquePaint);
                             }
                         }
                         pendingRects.Clear();
+                    }
+                    else if (op == "sh")
+                    {
+                        // 渐变填充：整页铺一层色也照样挡章
+                        MarkOpaquePaint(sawOpaquePaint);
                     }
                     else if (op == "n" || op == "W" || op == "W*" || op == "S" || op == "s")
                     {
@@ -644,6 +656,9 @@ namespace PDFQFZ.WPF.Services
                         if (idPos < 0) break;
                         int eiPos = IndexOfPdfToken(content, idPos + 2, "EI");
                         if (eiPos < 0) break;
+                        // V1.1.1.15：内联图片同样画在单位正方形里，且同样会盖住下层章
+                        AddUnitSquareBox(ctm, opaqueBoxes);
+                        MarkOpaquePaint(sawOpaquePaint);
                         i = eiPos + 2;
                     }
 
@@ -736,6 +751,40 @@ namespace PDFQFZ.WPF.Services
                 return true;
             }
             return false;
+        }
+
+        /// <summary>V1.1.1.15：记录"这一页有不透明绘制物"（图片 / 内联图片 / 大面积填充 / shading）。</summary>
+        private static void MarkOpaquePaint(bool[] sawOpaquePaint)
+        {
+            if (sawOpaquePaint != null && sawOpaquePaint.Length > 0) sawOpaquePaint[0] = true;
+        }
+
+        /// <summary>V1.1.1.15：该页是否"纯文字 / 矢量线"——没有任何可能不透明地盖住下层的东西。
+        /// 只有这种页才允许把章画到页面内容下面（保留"原文浮于章上"的衬底效果）；
+        /// 其余一律改画上层 + 正片叠底：正片叠底的红章压在白底、表格线、图片上都看得见，
+        /// 而画在下层的章只要被任何不透明内容盖住就会缺一块（用户反馈的第 1 页缺上半）。
+        /// 判不准（解析异常）时返回 false = 不当下层用，保证章一定看得见。</summary>
+        private static bool PageIsTextOnly(PdfReader reader, int page)
+        {
+            try
+            {
+                if (reader == null || page < 1 || page > reader.NumberOfPages) return false;
+                PdfDictionary pageDict = reader.GetPageN(page);
+                if (pageDict == null) return false;
+                byte[] content = PdfReader.GetPageContent(pageDict);
+                if (content == null || content.Length == 0) return true; // 空页：没有东西能盖章
+                iTextSharp.text.Rectangle psz = reader.GetPageSize(page);
+                float pw = psz.Width, ph = psz.Height;
+                int rot = reader.GetPageRotation(page);
+                if (rot == 90 || rot == 270) { pw = psz.Height; ph = psz.Width; }
+                var opaque = new List<iTextSharp.text.Rectangle>();
+                var transparent = new List<iTextSharp.text.Rectangle>();
+                bool[] saw = new bool[1];
+                CollectImageBoxesFromContent(content, FindPageResources(pageDict),
+                    new float[] { 1f, 0f, 0f, 1f, 0f, 0f }, pw, ph, opaque, transparent, saw, 0);
+                return !saw[0];
+            }
+            catch { return false; }
         }
 
         /// <summary>3x2 仿射矩阵相乘 m × n（PDF cm 语义：先应用 n 再应用 m）。</summary>
@@ -954,14 +1003,21 @@ namespace PDFQFZ.WPF.Services
                             // V1.1.1.14：骑缝章同样按"章框是否压在页面图绘制框上"逐页复核——
                             // 页面图只铺一部分时 underSeam 会误判，章被盖住后只剩一条。命中则改画上层 + Multiply。
                             bool seamForceOver = false;
+                            // V1.1.1.15：非纯文字页（有图片/底块）一律改画上层 + Multiply，保证章不被页面内容盖住
+                            if (underSeam && !PageIsTextOnly(pdfReader, page))
+                            {
+                                seamForceOver = true;
+                                waterMarkContent = pdfStamper.GetOverContent(page);
+                                underFallback = true;
+                            }
                             if (underSeam && rotation != 90 && rotation != 270)
                             {
                                 var seamBox = new iTextSharp.text.Rectangle(xPos, yPos, xPos + imageW, yPos + imageH);
                                 var seamOpaque = new List<iTextSharp.text.Rectangle>();
                                 var seamMask = new List<iTextSharp.text.Rectangle>();
-                                CollectPageImageBoxes(pdfReader, page, seamOpaque, seamMask);
+                                CollectPageImageBoxes(pdfReader, page, seamOpaque, seamMask, null);
                                 seamOpaque.AddRange(seamMask);
-                                seamForceOver = StampBoxHitByImage(seamOpaque, seamBox);
+                                seamForceOver = seamForceOver || StampBoxHitByImage(seamOpaque, seamBox);
                                 if (seamForceOver)
                                 {
                                     waterMarkContent = pdfStamper.GetOverContent(page);
@@ -998,7 +1054,13 @@ namespace PDFQFZ.WPF.Services
                         }
 
                         // V1.1.1.5：整页图片（扫描件/OCR件）自动回落章压字，否则章被图片盖住看不见
-                        bool underPg = opt.StampUnderText && !PageCoveredByFullImage(pdfReader, page);
+                        // V1.1.1.15：准入条件收紧为"该页是纯文字/矢量线"。之前只排除"整页被一张图铺满"，
+                        // 页面图只铺一部分（扫描件/照片贴在页面上半部、下方留白写落款）时会漏判 → 章走 UNDER →
+                        // 被页面图盖住，只剩图片下沿以外的一条，切口是水平直线（用户反馈"第 1 页章缺上半"）。
+                        // 现在只要页面上有图片 / 内联图片 / 大面积填充块 / shading 之一，就一律画上层 + Multiply：
+                        // 正片叠底的红章压在白底、表格线、图片上都看得见，文字照样透出章身。
+                        bool pageTextOnly = PageIsTextOnly(pdfReader, page);
+                        bool underPg = opt.StampUnderText && pageTextOnly && !PageCoveredByFullImage(pdfReader, page);
                         if (opt.StampUnderText && !underPg) underFallback = true;
                         waterMarkContent = underPg ? pdfStamper.GetUnderContent(page) : pdfStamper.GetOverContent(page);
                         // V1.1.1.14：整页判据只回答"有没有一张图铺满整页"。页面图只铺了一部分（扫描件/照片贴在页面上半部、
@@ -1011,7 +1073,7 @@ namespace PDFQFZ.WPF.Services
                         {
                             pageOpaqueBoxes = new List<iTextSharp.text.Rectangle>();
                             pageMaskBoxes = new List<iTextSharp.text.Rectangle>();
-                            CollectPageImageBoxes(pdfReader, page, pageOpaqueBoxes, pageMaskBoxes);
+                            CollectPageImageBoxes(pdfReader, page, pageOpaqueBoxes, pageMaskBoxes, null);
                             pageOpaqueBoxes.AddRange(pageMaskBoxes);
                         }
                         // V1.1.1.8：衬底被整页图片拦截时改用 Multiply 叠加，文字仍透出章身。
@@ -1021,7 +1083,7 @@ namespace PDFQFZ.WPF.Services
                         // V1.1.1.6 诊断：页面章层决策 + 该页叠字/水印框数量（定位"字没浮在章上"是层错还是框没进）
                         if (DiagEnabled) try {
                             int nWm = 0; try { nWm = opt.Watermarks == null ? 0 : opt.Watermarks.Count(b => b != null && (b.Page == 0 || b.Page == page)); } catch { }
-                            System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-PAGE] page=" + page + " StampUnderText=" + opt.StampUnderText + " 章=" + (underPg ? "UNDER(原文下)" : "OVER(压原文)") + " 本章水印框=" + nWm + " 总框=" + (opt.Watermarks==null?0:opt.Watermarks.Count) + Environment.NewLine, System.Text.Encoding.UTF8);
+                            System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-PAGE] page=" + page + " StampUnderText=" + opt.StampUnderText + " 纯文字页=" + pageTextOnly + " 章=" + (underPg ? "UNDER(原文下)" : "OVER(压原文)") + " 本章水印框=" + nWm + " 总框=" + (opt.Watermarks==null?0:opt.Watermarks.Count) + Environment.NewLine, System.Text.Encoding.UTF8);
                         } catch { }
                         int pageRotation = pdfReader.GetPageRotation(page);
                         iTextSharp.text.Rectangle pageSize = pdfReader.GetPageSize(page);
@@ -1144,7 +1206,7 @@ namespace PDFQFZ.WPF.Services
 
                 // V1.1.1.5：整页图片回落提示（衬底会被图片盖住的页已自动改章压字，保证印章可见）
                 if (opt.StampUnderText && underFallback)
-                    log("提示：检测到整页图片（扫描件），已自动改用章压字，保证印章可见；文字版 PDF 才支持原文浮于章上。");
+                    log("提示：检测到页面含图片或底块，已自动改用章压字（正片叠底，文字仍透出章身），保证印章完整可见；纯文字版 PDF 才支持原文浮于章上。");
                 succeeded = true;   // 成功产出：finally 不再删除该文件
                 return true;
             }
