@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -57,6 +57,29 @@ namespace PDFQFZ.WPF.Services
     {
         /// <summary>V1.0.0.38：文字水印高频诊断日志开关（默认关；config.ini diagWatermark=1 时由壳层启动注入）。关时跳过逐行/逐框写盘 I/O。</summary>
         public static bool DiagEnabled = false;
+
+        // V1.1.1.16：每次盖章在输出文件旁边写一份《自检报告.txt》——把"这页有什么、章画在哪层"写清楚，
+        // 用户只要把这份 txt 发回来就能定位"章被什么盖住"，不必上传整份合同。
+        [ThreadStatic] private static System.Text.StringBuilder _diagReport;
+
+        private static void DiagReportLine(string line)
+        {
+            System.Text.StringBuilder sb = _diagReport;
+            if (sb == null) return;
+            try { sb.AppendLine(line); } catch { }
+        }
+
+        private static void WriteDiagReport(string outputPath)
+        {
+            try
+            {
+                System.Text.StringBuilder sb = _diagReport;
+                if (sb == null || sb.Length == 0) return;
+                System.IO.File.WriteAllText(outputPath + ".自检报告.txt", sb.ToString(), System.Text.Encoding.UTF8);
+            }
+            catch { }
+            finally { _diagReport = null; }
+        }
         // ===== 打点结束 =====
 
         // ===================== 印章资源准备 =====================
@@ -450,6 +473,23 @@ namespace PDFQFZ.WPF.Services
                 if (rot == 90 || rot == 270) { pw = psz.Height; ph = psz.Width; }
                 CollectImageBoxesFromContent(content, FindPageResources(pageDict),
                     new float[] { 1f, 0f, 0f, 1f, 0f, 0f }, pw, ph, opaqueBoxes, transparentBoxes, sawOpaquePaint, 0);
+                DiagReportLine("    扫描结果：不透明框=" + opaqueBoxes.Count + " 透明框=" + transparentBoxes.Count
+                    + " 存在不透明绘制=" + (sawOpaquePaint != null && sawOpaquePaint.Length > 0 && sawOpaquePaint[0]));
+                try
+                {
+                    var sorted = new List<iTextSharp.text.Rectangle>(opaqueBoxes);
+                    sorted.Sort((a, b) => (b.Width * b.Height).CompareTo(a.Width * a.Height));
+                    int lim = sorted.Count < 6 ? sorted.Count : 6;
+                    for (int q = 0; q < lim; q++)
+                    {
+                        var rb = sorted[q];
+                        DiagReportLine("      框#" + (q + 1) + " (" + rb.Left.ToString("0.0") + "," + rb.Bottom.ToString("0.0")
+                            + ")-(" + rb.Right.ToString("0.0") + "," + rb.Top.ToString("0.0") + ") 尺寸="
+                            + rb.Width.ToString("0.0") + "x" + rb.Height.ToString("0.0") + " 占页="
+                            + (100f * rb.Width * rb.Height / (pw * ph)).ToString("0.0") + "%");
+                    }
+                }
+                catch { }
             }
             catch { }
         }
@@ -852,6 +892,40 @@ namespace PDFQFZ.WPF.Services
                 pdfStamper = new PdfStamper(pdfReader, fileStream);
 
                 int numberOfPages = pdfReader.NumberOfPages;
+                // V1.1.1.16：初始化自检报告（写到输出文件旁边，定位"章被谁盖住"）
+                _diagReport = new System.Text.StringBuilder();
+                try
+                {
+                    _diagReport.AppendLine("FileStampWatermark 自检报告  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    _diagReport.AppendLine("版本：1.1.1.16");
+                    _diagReport.AppendLine("源文件：" + inputfilepath);
+                    _diagReport.AppendLine("输出文件：" + outputfilepath);
+                    _diagReport.AppendLine("设置：原文浮于章上(StampUnderText)=" + opt.StampUnderText + "  章尺寸=" + opt.SizeMm + "mm  骑缝类型=" + opt.QfzType);
+                    _diagReport.AppendLine("页数=" + numberOfPages);
+                    for (int dp = 1; dp <= numberOfPages; dp++)
+                    {
+                        try
+                        {
+                            iTextSharp.text.Rectangle ds = pdfReader.GetPageSize(dp);
+                            iTextSharp.text.Rectangle dr = pdfReader.GetPageSizeWithRotation(dp);
+                            PdfDictionary pd = pdfReader.GetPageN(dp);
+                            PdfArray mbA = pd == null ? null : pd.GetAsArray(PdfName.MEDIABOX);
+                            PdfArray cbA = pd == null ? null : pd.GetAsArray(PdfName.CROPBOX);
+                            int anCnt = 0;
+                            if (pd != null) { PdfArray an = pd.GetAsArray(PdfName.ANNOTS); if (an != null) anCnt = an.Size; }
+                            int clen = 0;
+                            try { byte[] cc = PdfReader.GetPageContent(pd); if (cc != null) clen = cc.Length; } catch { }
+                            _diagReport.AppendLine("  第" + dp + "页 显示=" + dr.Width.ToString("0.0") + "x" + dr.Height.ToString("0.0")
+                                + "pt 裁切框=" + ds.Width.ToString("0.0") + "x" + ds.Height.ToString("0.0")
+                                + "pt 旋转=" + pdfReader.GetPageRotation(dp)
+                                + " MediaBox=" + (mbA == null ? "继承" : mbA.ToString())
+                                + " CropBox=" + (cbA == null ? "无" : cbA.ToString())
+                                + " 注释=" + anCnt + " 内容流字节=" + clen);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
                 int qfzPages = 0;
                 List<int> qfzList = new List<int>();
 
@@ -1063,19 +1137,20 @@ namespace PDFQFZ.WPF.Services
                         bool underPg = opt.StampUnderText && pageTextOnly && !PageCoveredByFullImage(pdfReader, page);
                         if (opt.StampUnderText && !underPg) underFallback = true;
                         waterMarkContent = underPg ? pdfStamper.GetUnderContent(page) : pdfStamper.GetOverContent(page);
+                        DiagReportLine("  第" + page + "页 层决策：纯文字页=" + pageTextOnly + " 原文浮于章上=" + opt.StampUnderText
+                            + " → 章画在 " + (underPg ? "下层(UNDER，会被页面内容盖住)" : "上层(OVER，压原文)") + "，本章数=" + pagePlacements.Count);
                         // V1.1.1.14：整页判据只回答"有没有一张图铺满整页"。页面图只铺了一部分（扫描件/照片贴在页面上半部、
                         // 下方留白写落款）时它判 false → 章走 UNDER → 章被页面图盖住，只剩图片下沿以外的那一条露出来，
                         // 切口是一条水平直线（用户反馈的"导出后章上半部分没显示"）。这里再按"章的 bbox 是否压在
                         // 页面图绘制框上"逐枚判定：命中就把这一枚改画到上层 + Multiply，视觉上仍是"文字浮于章上"。
                         List<iTextSharp.text.Rectangle> pageOpaqueBoxes = null;
                         List<iTextSharp.text.Rectangle> pageMaskBoxes = null;
-                        if (underPg)
-                        {
-                            pageOpaqueBoxes = new List<iTextSharp.text.Rectangle>();
-                            pageMaskBoxes = new List<iTextSharp.text.Rectangle>();
-                            CollectPageImageBoxes(pdfReader, page, pageOpaqueBoxes, pageMaskBoxes, null);
-                            pageOpaqueBoxes.AddRange(pageMaskBoxes);
-                        }
+                        // V1.1.1.16：无论画哪层都扫一遍（自检报告要写出"这页有哪些图片/底块"），
+                        // 只有走 UNDER 时才拿它做"章是否压在框上"的逐枚判定。
+                        pageOpaqueBoxes = new List<iTextSharp.text.Rectangle>();
+                        pageMaskBoxes = new List<iTextSharp.text.Rectangle>();
+                        CollectPageImageBoxes(pdfReader, page, pageOpaqueBoxes, pageMaskBoxes, null);
+                        pageOpaqueBoxes.AddRange(pageMaskBoxes);
                         // V1.1.1.8：衬底被整页图片拦截时改用 Multiply 叠加，文字仍透出章身。
                         // 注意：ApplyMultiplyBlend 含 SaveState，必须与 RestoreContentState 成对——
                         // 故放在下面的逐章循环内（每枚章单独开关/还原），不可提到此处每页只开一次，
@@ -1151,6 +1226,9 @@ namespace PDFQFZ.WPF.Services
                                     var stampBox = new iTextSharp.text.Rectangle(centerX - bboxW / 2f, centerY - bboxH / 2f,
                                         centerX + bboxW / 2f, centerY + bboxH / 2f);
                                     stampForceOver = StampBoxHitByImage(pageOpaqueBoxes, stampBox);
+                                    DiagReportLine("    章框 (" + stampBox.Left.ToString("0.0") + "," + stampBox.Bottom.ToString("0.0")
+                                        + ")-(" + stampBox.Right.ToString("0.0") + "," + stampBox.Top.ToString("0.0")
+                                        + ") 压在框上=" + stampForceOver + " 旋转=" + rotateDeg.ToString("0"));
                                     if (stampForceOver)
                                     {
                                         underFallback = true;
@@ -1207,6 +1285,7 @@ namespace PDFQFZ.WPF.Services
                 // V1.1.1.5：整页图片回落提示（衬底会被图片盖住的页已自动改章压字，保证印章可见）
                 if (opt.StampUnderText && underFallback)
                     log("提示：检测到页面含图片或底块，已自动改用章压字（正片叠底，文字仍透出章身），保证印章完整可见；纯文字版 PDF 才支持原文浮于章上。");
+                WriteDiagReport(outputfilepath);   // V1.1.1.16：输出旁写自检报告
                 succeeded = true;   // 成功产出：finally 不再删除该文件
                 return true;
             }
