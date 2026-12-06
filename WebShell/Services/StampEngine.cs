@@ -412,6 +412,329 @@ namespace PDFQFZ.WPF.Services
         }
 
 
+        /// <summary>V1.1.1.14：取该页的 /Resources（/Resources 可能继承自父节点，沿 PARENT 链向上找）。</summary>
+        private static PdfDictionary FindPageResources(PdfDictionary pageDict)
+        {
+            PdfDictionary dict = pageDict;
+            int guard = 0;
+            while (dict != null && guard++ < 10)
+            {
+                PdfDictionary res = dict.GetAsDict(PdfName.RESOURCES);
+                if (res != null) return res;
+                dict = dict.GetAsDict(PdfName.PARENT);
+            }
+            return null;
+        }
+
+        /// <summary>V1.1.1.14：收集该页所有图片的实际绘制包围盒（用户空间 pt），并递归进入 Form XObject。
+        /// 语义依据 PDF 32000-1 §8.9.5：图片 XObject 画在**单位正方形**里，CTM 的 a/d 就是它的绘制尺寸（pt），
+        /// 不是"像素尺寸 × 缩放"。旧的 TryGetImageDrawSize 按像素乘缩放，会把任意小图算成铺满整页。
+        /// 同时必须递归 Form XObject：整页内容包在一个 Form 里时，页面自身 Resources 查不到 /Image，
+        /// 旧判据直接判"未铺满"→ 章走 GetUnderContent → 被页面图盖住（V1.1.1.14 修的正是这一类）。
+        /// transparentBoxes 收带 /SMask 的图：覆盖判定要跳过它们（保持 V1.1.1.6 行为），
+        /// 遮挡判定要用它们（带 SMask 的图也可能是不透明的，宁可多判不漏判）。</summary>
+        private static void CollectPageImageBoxes(PdfReader reader, int page,
+            List<iTextSharp.text.Rectangle> opaqueBoxes, List<iTextSharp.text.Rectangle> transparentBoxes)
+        {
+            try
+            {
+                if (reader == null || page < 1 || page > reader.NumberOfPages) return;
+                PdfDictionary pageDict = reader.GetPageN(page);
+                if (pageDict == null) return;
+                byte[] content = PdfReader.GetPageContent(pageDict);
+                if (content == null || content.Length == 0) return;
+                iTextSharp.text.Rectangle psz = reader.GetPageSize(page);
+                float pw = psz.Width, ph = psz.Height;
+                int rot = reader.GetPageRotation(page);
+                if (rot == 90 || rot == 270) { pw = psz.Height; ph = psz.Width; }
+                CollectImageBoxesFromContent(content, FindPageResources(pageDict),
+                    new float[] { 1f, 0f, 0f, 1f, 0f, 0f }, pw, ph, opaqueBoxes, transparentBoxes, 0);
+            }
+            catch { }
+        }
+
+        /// <summary>V1.1.1.14：扫内容流，跟踪 q/Q 栈与 cm，遇到 Do 时按 XObject 类型分别处理
+        /// （/Image → 记包围盒；/Form → 矩阵复合后递归）。内联图片 BI...ID...EI 整体跳过。
+        /// 另外记"大面积填充矩形"（≥ 页面 10%）：白底块/贴图底衬同样会把下层章盖掉，
+        /// 只是它们不是图片，光看 XObject 抓不到。</summary>
+        private static void CollectImageBoxesFromContent(byte[] content, PdfDictionary res, float[] baseCtm,
+            float pageW, float pageH,
+            List<iTextSharp.text.Rectangle> opaqueBoxes, List<iTextSharp.text.Rectangle> transparentBoxes, int depth)
+        {
+            if (content == null || content.Length == 0 || depth > 8) return;
+
+            float[] ctm = (float[])baseCtm.Clone();
+            var qs = new System.Collections.Generic.Stack<float[]>();
+            var operands = new System.Collections.Generic.List<float>(8);
+            var pendingRects = new List<iTextSharp.text.Rectangle>();
+            string lastName = null; // 最近读到的名称（/Im0 Do 的 "Im0"）
+            float bigRectArea = pageW * pageH * 0.10f;
+
+            int i = 0, n = content.Length;
+            while (i < n)
+            {
+                byte b = content[i];
+                if (b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09 || b == 0x0C || b == 0x00) { i++; continue; }
+                if (b == (byte)'%')
+                {
+                    i++;
+                    while (i < n && content[i] != 0x0A && content[i] != 0x0D) i++;
+                    continue;
+                }
+                // 字面串 (...)
+                if (b == (byte)'(')
+                {
+                    i++; int d = 1;
+                    while (i < n && d > 0)
+                    {
+                        if (content[i] == (byte)'\\') { i += 2; continue; }
+                        if (content[i] == (byte)'(') d++;
+                        else if (content[i] == (byte)')') d--;
+                        i++;
+                    }
+                    operands.Add(float.NaN);
+                    continue;
+                }
+                // 字典 <<...>>
+                if (b == (byte)'<' && i + 1 < n && content[i + 1] == (byte)'<')
+                {
+                    i += 2; int d = 2;
+                    while (i < n && d > 0)
+                    {
+                        if (content[i] == (byte)'<' && i + 1 < n && content[i + 1] == (byte)'<') { d++; i += 2; continue; }
+                        if (content[i] == (byte)'>' && i + 1 < n && content[i + 1] == (byte)'>') { d--; i += 2; continue; }
+                        i++;
+                    }
+                    operands.Add(float.NaN);
+                    continue;
+                }
+                // 十六进制串 <...>
+                if (b == (byte)'<')
+                {
+                    i++; while (i < n && content[i] != (byte)'>') i++; i++;
+                    operands.Add(float.NaN);
+                    continue;
+                }
+                if (b == (byte)'[' || b == (byte)']' || b == (byte)'{' || b == (byte)'}' ||
+                    b == (byte)')' || b == (byte)'>')
+                {
+                    i++;
+                    continue;
+                }
+                // 数字
+                if ((b >= (byte)'0' && b <= (byte)'9') || b == (byte)'.' || b == (byte)'-' || b == (byte)'+')
+                {
+                    int st = i;
+                    if (content[i] == (byte)'-' || content[i] == (byte)'+') i++;
+                    while (i < n)
+                    {
+                        byte d = content[i];
+                        if ((d >= (byte)'0' && d <= (byte)'9') || d == (byte)'.' || d == (byte)'-' || d == (byte)'+') { i++; continue; }
+                        break;
+                    }
+                    float fv;
+                    if (float.TryParse(System.Text.Encoding.ASCII.GetString(content, st, i - st),
+                            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fv))
+                    {
+                        operands.Add(fv);
+                    }
+                    continue;
+                }
+                // 名称 /Name
+                if (b == (byte)'/')
+                {
+                    i++; int st = i;
+                    while (i < n)
+                    {
+                        byte d = content[i];
+                        bool delim = d <= 0x20 || d == (byte)'/' || d == (byte)'(' || d == (byte)')' ||
+                                     d == (byte)'<' || d == (byte)'>' || d == (byte)'[' || d == (byte)']' ||
+                                     d == (byte)'{' || d == (byte)'}' || d == (byte)'%';
+                        if (delim) break;
+                        i++;
+                    }
+                    if (i > st) lastName = System.Text.Encoding.ASCII.GetString(content, st, i - st);
+                    operands.Add(float.NaN);
+                    continue;
+                }
+                // 操作符
+                {
+                    int st = i;
+                    while (i < n)
+                    {
+                        byte d = content[i];
+                        bool delim = d <= 0x20 || d == (byte)'/' || d == (byte)'(' || d == (byte)')' ||
+                                     d == (byte)'[' || d == (byte)']' || d == (byte)'{' || d == (byte)'}' ||
+                                     d == (byte)'<' || d == (byte)'>' || d == (byte)'%';
+                        if (delim) break;
+                        i++;
+                    }
+                    string op = System.Text.Encoding.ASCII.GetString(content, st, i - st);
+                    if (op.Length == 0) { i++; continue; }
+
+                    if (op == "q") { qs.Push((float[])ctm.Clone()); }
+                    else if (op == "Q") { if (qs.Count > 0) ctm = qs.Pop(); }
+                    else if (op == "cm" && operands.Count >= 6)
+                    {
+                        float[] m = new float[6];
+                        for (int k = 5; k >= 0; k--) m[k] = operands[operands.Count - 6 + k];
+                        ctm = MulMatrix(m, ctm);
+                    }
+                    else if (op == "Do" && !string.IsNullOrEmpty(lastName) && res != null)
+                    {
+                        PdfDictionary xobjs = res.GetAsDict(PdfName.XOBJECT);
+                        PdfStream stm = xobjs == null ? null : PdfReader.GetPdfObject(xobjs.Get(new PdfName(lastName))) as PdfStream;
+                        if (stm != null)
+                        {
+                            PdfName sub = stm.GetAsName(PdfName.SUBTYPE);
+                            if (PdfName.IMAGE.Equals(sub))
+                            {
+                                bool hasMask = stm.GetAsDict(PdfName.SMASK) != null || stm.GetAsStream(PdfName.SMASK) != null;
+                                AddUnitSquareBox(ctm, hasMask ? transparentBoxes : opaqueBoxes);
+                            }
+                            else if (PdfName.FORM.Equals(sub))
+                            {
+                                float[] fm = ReadMatrixArray(stm.GetAsArray(PdfName.MATRIX));
+                                float[] childCtm = MulMatrix(fm, ctm);
+                                PdfDictionary childRes = stm.GetAsDict(PdfName.RESOURCES) ?? res;
+                                byte[] childContent = null;
+                                try { childContent = PdfReader.GetStreamBytes(stm); } catch { }
+                                if (childContent != null && childContent.Length > 0)
+                                {
+                                    CollectImageBoxesFromContent(childContent, childRes, childCtm,
+                                        pageW, pageH, opaqueBoxes, transparentBoxes, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                    else if (op == "re" && operands.Count >= 4)
+                    {
+                        // 记下路径里的矩形；是否"画出来"由后面的填充操作符决定
+                        float rx = operands[operands.Count - 4], ry = operands[operands.Count - 3];
+                        float rw = operands[operands.Count - 2], rh = operands[operands.Count - 1];
+                        if (rw < 0f) { rx += rw; rw = -rw; }
+                        if (rh < 0f) { ry += rh; rh = -rh; }
+                        if (rw > 0.5f && rh > 0.5f) pendingRects.Add(TransformBox(ctm, rx, ry, rw, rh));
+                    }
+                    else if (op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b" || op == "b*")
+                    {
+                        // 填充路径：只有"大面积"矩形才当作可能遮挡章的不透明底块（小表格单元/下划线不参与，
+                        // 避免把正常表格页全判成遮挡，白白牺牲"原文浮于章上"的衬底效果）
+                        if (bigRectArea > 0f)
+                        {
+                            for (int k = 0; k < pendingRects.Count; k++)
+                            {
+                                var rb = pendingRects[k];
+                                if (rb.Width * rb.Height >= bigRectArea) opaqueBoxes.Add(rb);
+                            }
+                        }
+                        pendingRects.Clear();
+                    }
+                    else if (op == "n" || op == "W" || op == "W*" || op == "S" || op == "s")
+                    {
+                        pendingRects.Clear(); // 不填充的路径（裁剪/描边）不遮挡
+                    }
+                    else if (op == "BI")
+                    {
+                        // 内联图片：BI <参数> ID <二进制> EI —— 直接跳到 EI，避免二进制被当操作符误解析
+                        int idPos = IndexOfPdfToken(content, i, "ID");
+                        if (idPos < 0) break;
+                        int eiPos = IndexOfPdfToken(content, idPos + 2, "EI");
+                        if (eiPos < 0) break;
+                        i = eiPos + 2;
+                    }
+
+                    lastName = null;
+                    operands.Clear();
+                }
+            }
+        }
+
+        /// <summary>V1.1.1.14：把矩形 (x,y,w,h) 四角经 CTM 变换后的 min/max 记成一个包围盒。</summary>
+        private static iTextSharp.text.Rectangle TransformBox(float[] ctm, float x, float y, float w, float h)
+        {
+            float x0 = ctm[0] * x + ctm[2] * y + ctm[4];
+            float y0 = ctm[1] * x + ctm[3] * y + ctm[5];
+            float x1 = ctm[0] * (x + w) + ctm[2] * y + ctm[4];
+            float y1 = ctm[1] * (x + w) + ctm[3] * y + ctm[5];
+            float x2 = ctm[0] * x + ctm[2] * (y + h) + ctm[4];
+            float y2 = ctm[1] * x + ctm[3] * (y + h) + ctm[5];
+            float x3 = ctm[0] * (x + w) + ctm[2] * (y + h) + ctm[4];
+            float y3 = ctm[1] * (x + w) + ctm[3] * (y + h) + ctm[5];
+            float minX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3));
+            float maxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3));
+            float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
+            float maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
+            return new iTextSharp.text.Rectangle(minX, minY, maxX, maxY);
+        }
+
+        /// <summary>V1.1.1.14：把单位正方形经 CTM 变换后的 min/max 记成一个包围盒（退化尺寸忽略）。</summary>
+        private static void AddUnitSquareBox(float[] ctm, List<iTextSharp.text.Rectangle> boxes)
+        {
+            if (boxes == null) return;
+            float x0 = ctm[4], y0 = ctm[5];
+            float x1 = ctm[0] + ctm[4], y1 = ctm[1] + ctm[5];
+            float x2 = ctm[2] + ctm[4], y2 = ctm[3] + ctm[5];
+            float x3 = ctm[0] + ctm[2] + ctm[4], y3 = ctm[1] + ctm[3] + ctm[5];
+            float minX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3));
+            float maxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3));
+            float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
+            float maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
+            if (maxX - minX < 0.5f || maxY - minY < 0.5f) return;
+            boxes.Add(new iTextSharp.text.Rectangle(minX, minY, maxX, maxY));
+        }
+
+        /// <summary>V1.1.1.14：读 /Matrix（缺省单位阵）。</summary>
+        private static float[] ReadMatrixArray(PdfArray arr)
+        {
+            float[] m = new float[] { 1f, 0f, 0f, 1f, 0f, 0f };
+            if (arr == null || arr.Size < 6) return m;
+            try
+            {
+                for (int k = 0; k < 6; k++) m[k] = arr.GetAsNumber(k).FloatValue;
+            }
+            catch { return new float[] { 1f, 0f, 0f, 1f, 0f, 0f }; }
+            return m;
+        }
+
+        /// <summary>V1.1.1.14：在字节流里找左右都被空白界定的 ASCII token（用于跳过内联图片的 ID/EI）。</summary>
+        private static int IndexOfPdfToken(byte[] buf, int from, string token)
+        {
+            if (buf == null || string.IsNullOrEmpty(token)) return -1;
+            byte[] t = System.Text.Encoding.ASCII.GetBytes(token);
+            int n = buf.Length;
+            for (int i = Math.Max(0, from); i + t.Length <= n; i++)
+            {
+                bool ok = true;
+                for (int k = 0; k < t.Length; k++)
+                {
+                    if (buf[i + k] != t[k]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                bool leftOk = i == 0 || buf[i - 1] <= 0x20;
+                bool rightOk = i + t.Length >= n || buf[i + t.Length] <= 0x20;
+                if (leftOk && rightOk) return i;
+            }
+            return -1;
+        }
+
+        /// <summary>V1.1.1.14：章的包围盒是否与任一页面图片的绘制框相交。
+        /// 留 2pt 容差，宁可多判不漏判：多判的后果只是改用 Multiply 上层绘制（视觉上仍等效"文字浮于章上"），
+        /// 漏判的后果是章被页面图盖住 —— 正是用户反馈的"导出后上半部分没显示"。</summary>
+        private static bool StampBoxHitByImage(List<iTextSharp.text.Rectangle> imageBoxes, iTextSharp.text.Rectangle stampBox)
+        {
+            if (imageBoxes == null || imageBoxes.Count == 0 || stampBox == null) return false;
+            const float pad = 2f;
+            foreach (var ib in imageBoxes)
+            {
+                if (ib == null) continue;
+                if (stampBox.Right + pad < ib.Left || stampBox.Left - pad > ib.Right) continue;
+                if (stampBox.Top + pad < ib.Bottom || stampBox.Bottom - pad > ib.Top) continue;
+                return true;
+            }
+            return false;
+        }
+
         /// <summary>3x2 仿射矩阵相乘 m × n（PDF cm 语义：先应用 n 再应用 m）。</summary>
         private static float[] MulMatrix(float[] m, float[] n)
         {
@@ -561,7 +884,7 @@ namespace PDFQFZ.WPF.Services
                             // 「公章盖住文字」的直接原因。改为叠加 Multiply 混合模式画章：
                             // 红章油墨与页面正片叠底，黑字在章身下仍清晰可见、白纸处呈红，
                             // 视觉等同真实盖章（文字保持矢量可选），且不依赖 PDF 内部结构。
-                            if (opt.StampUnderText && !underSeam) ApplyMultiplyBlend(waterMarkContent);
+                            // V1.1.1.14：Multiply 的开启挪到下面 xPos/yPos 算完之后（需要章框做遮挡判定）。
                             // V1.1.1.6 诊断：骑缝章层决策（StampUnderText=true 时期望 UNDER，被整页图片拦截时回落 OVER+Multiply）
                             if (DiagEnabled) try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-SEAM] page=" + page + " StampUnderText=" + opt.StampUnderText + " → " + (underSeam ? "GetUnderContent(章在原文下)" : "GetOverContent(章压原文) + Multiply(字仍透出)") + Environment.NewLine, System.Text.Encoding.UTF8); } catch { }
                             int rotation = pdfReader.GetPageRotation(page);
@@ -625,10 +948,30 @@ namespace PDFQFZ.WPF.Services
                                 xPos = (pWidth - imageW) * opt.WzPercent / 100;
                                 yPos = 0;
                             }
+                            // V1.1.1.14：骑缝章同样按"章框是否压在页面图绘制框上"逐页复核——
+                            // 页面图只铺一部分时 underSeam 会误判，章被盖住后只剩一条。命中则改画上层 + Multiply。
+                            bool seamForceOver = false;
+                            if (underSeam && rotation != 90 && rotation != 270)
+                            {
+                                var seamBox = new iTextSharp.text.Rectangle(xPos, yPos, xPos + imageW, yPos + imageH);
+                                var seamOpaque = new List<iTextSharp.text.Rectangle>();
+                                var seamMask = new List<iTextSharp.text.Rectangle>();
+                                CollectPageImageBoxes(pdfReader, page, seamOpaque, seamMask);
+                                seamOpaque.AddRange(seamMask);
+                                seamForceOver = StampBoxHitByImage(seamOpaque, seamBox);
+                                if (seamForceOver)
+                                {
+                                    waterMarkContent = pdfStamper.GetOverContent(page);
+                                    underFallback = true;
+                                    if (DiagEnabled) try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-SEAM-FIX] page=" + page + " 骑缝章框压在页面图上 → 改画 OVER+Multiply" + Environment.NewLine, System.Text.Encoding.UTF8); } catch { }
+                                }
+                            }
+                            bool seamBlend = opt.StampUnderText && (!underSeam || seamForceOver);
+                            if (seamBlend) ApplyMultiplyBlend(waterMarkContent);
                             image.SetAbsolutePosition(xPos, yPos);
                             waterMarkContent.AddImage(image);
                             // V1.1.1.8：本页若走过 Multiply 叠加，画完即还原，避免泄漏到后续内容
-                            if (opt.StampUnderText && !underSeam) RestoreContentState(waterMarkContent);
+                            if (seamBlend) RestoreContentState(waterMarkContent);
                         }
                         startIndex += tmp;
                     }
@@ -655,6 +998,19 @@ namespace PDFQFZ.WPF.Services
                         bool underPg = opt.StampUnderText && !PageCoveredByFullImage(pdfReader, page);
                         if (opt.StampUnderText && !underPg) underFallback = true;
                         waterMarkContent = underPg ? pdfStamper.GetUnderContent(page) : pdfStamper.GetOverContent(page);
+                        // V1.1.1.14：整页判据只回答"有没有一张图铺满整页"。页面图只铺了一部分（扫描件/照片贴在页面上半部、
+                        // 下方留白写落款）时它判 false → 章走 UNDER → 章被页面图盖住，只剩图片下沿以外的那一条露出来，
+                        // 切口是一条水平直线（用户反馈的"导出后章上半部分没显示"）。这里再按"章的 bbox 是否压在
+                        // 页面图绘制框上"逐枚判定：命中就把这一枚改画到上层 + Multiply，视觉上仍是"文字浮于章上"。
+                        List<iTextSharp.text.Rectangle> pageOpaqueBoxes = null;
+                        List<iTextSharp.text.Rectangle> pageMaskBoxes = null;
+                        if (underPg)
+                        {
+                            pageOpaqueBoxes = new List<iTextSharp.text.Rectangle>();
+                            pageMaskBoxes = new List<iTextSharp.text.Rectangle>();
+                            CollectPageImageBoxes(pdfReader, page, pageOpaqueBoxes, pageMaskBoxes);
+                            pageOpaqueBoxes.AddRange(pageMaskBoxes);
+                        }
                         // V1.1.1.8：衬底被整页图片拦截时改用 Multiply 叠加，文字仍透出章身。
                         // 注意：ApplyMultiplyBlend 含 SaveState，必须与 RestoreContentState 成对——
                         // 故放在下面的逐章循环内（每枚章单独开关/还原），不可提到此处每页只开一次，
@@ -718,11 +1074,32 @@ namespace PDFQFZ.WPF.Services
                                     placementWidth, placementHeight, rotateDeg, out placementX, out placementY);
                                 // V1.1.1.8：本枚章若走 Multiply 叠加（衬底被整页图片拦截），画完立即还原，
                                 // 保证同页后续章与文字水印不受连带正片叠底影响（与 RestoreContentState 成对）
-                                bool blendPg = opt.StampUnderText && !underPg;
-                                if (blendPg) ApplyMultiplyBlend(waterMarkContent);
+                                // V1.1.1.14：UNDER 模式下再逐枚检查——章框压在页面图绘制框上就被盖住，改画上层。
+                                bool stampForceOver = false;
+                                if (underPg && pageOpaqueBoxes != null && pageOpaqueBoxes.Count > 0
+                                    && pageRotation != 90 && pageRotation != 270)
+                                {
+                                    float bboxW = Math.Abs(placementWidth * (float)Math.Cos(rotateDeg * Math.PI / 180.0))
+                                                + Math.Abs(placementHeight * (float)Math.Sin(rotateDeg * Math.PI / 180.0));
+                                    float bboxH = Math.Abs(placementWidth * (float)Math.Sin(rotateDeg * Math.PI / 180.0))
+                                                + Math.Abs(placementHeight * (float)Math.Cos(rotateDeg * Math.PI / 180.0));
+                                    var stampBox = new iTextSharp.text.Rectangle(centerX - bboxW / 2f, centerY - bboxH / 2f,
+                                        centerX + bboxW / 2f, centerY + bboxH / 2f);
+                                    stampForceOver = StampBoxHitByImage(pageOpaqueBoxes, stampBox);
+                                    if (stampForceOver)
+                                    {
+                                        underFallback = true;
+                                        if (DiagEnabled) try {
+                                            System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-PAGE-FIX] page=" + page + " 章框(" + stampBox.Left.ToString("0.0") + "," + stampBox.Bottom.ToString("0.0") + ")-(" + stampBox.Right.ToString("0.0") + "," + stampBox.Top.ToString("0.0") + ") 压在页面图上 → 改画 OVER+Multiply" + Environment.NewLine, System.Text.Encoding.UTF8);
+                                        } catch { }
+                                    }
+                                }
+                                PdfContentByte stampContent = stampForceOver ? pdfStamper.GetOverContent(page) : waterMarkContent;
+                                bool blendPg = opt.StampUnderText && (!underPg || stampForceOver);
+                                if (blendPg) ApplyMultiplyBlend(stampContent);
                                 placementImage.SetAbsolutePosition(placementX, placementY);
-                                waterMarkContent.AddImage(placementImage);
-                                if (blendPg) RestoreContentState(waterMarkContent);
+                                stampContent.AddImage(placementImage);
+                                if (blendPg) RestoreContentState(stampContent);
                             }
                         }
                     }
