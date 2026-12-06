@@ -598,7 +598,10 @@ namespace PDFQFZ.WPF.Services
                                 float[] childCtm = MulMatrix(fm, ctm);
                                 PdfDictionary childRes = stm.GetAsDict(PdfName.RESOURCES) ?? res;
                                 byte[] childContent = null;
-                                try { childContent = PdfReader.GetStreamBytes(stm); } catch { }
+                                // iTextSharp 5 的 GetStreamBytes 只接受 PRStream（PdfStream 是基类），
+                                // 未完全解析的流会拿不到 PRStream，此时跳过该 Form（保守：不改变原有层决策）。
+                                PRStream prs = stm as PRStream;
+                                if (prs != null) { try { childContent = PdfReader.GetStreamBytes(prs); } catch { } }
                                 if (childContent != null && childContent.Length > 0)
                                 {
                                     CollectImageBoxesFromContent(childContent, childRes, childCtm,
