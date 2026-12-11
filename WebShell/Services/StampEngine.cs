@@ -892,12 +892,15 @@ namespace PDFQFZ.WPF.Services
                 pdfStamper = new PdfStamper(pdfReader, fileStream);
 
                 int numberOfPages = pdfReader.NumberOfPages;
-                // V1.1.1.16：初始化自检报告（写到输出文件旁边，定位"章被谁盖住"）
+                // V1.1.1.17：自检报告改为**默认关闭**——只有 config.ini 里 diagWatermark=1（诊断模式）时才生成，
+                // 平时不在用户的输出目录里留任何多余文件。需要排障时打开诊断再导出一次即可。
+                if (DiagEnabled)
+                {
                 _diagReport = new System.Text.StringBuilder();
                 try
                 {
                     _diagReport.AppendLine("FileStampWatermark 自检报告  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-                    _diagReport.AppendLine("版本：1.1.1.16");
+                    _diagReport.AppendLine("版本：" + System.Reflection.Assembly.GetExecutingAssembly().GetName().Version);
                     _diagReport.AppendLine("源文件：" + inputfilepath);
                     _diagReport.AppendLine("输出文件：" + outputfilepath);
                     _diagReport.AppendLine("设置：原文浮于章上(StampUnderText)=" + opt.StampUnderText + "  章尺寸=" + opt.SizeMm + "mm  骑缝类型=" + opt.QfzType);
@@ -926,6 +929,7 @@ namespace PDFQFZ.WPF.Services
                     }
                 }
                 catch { }
+                }
                 int qfzPages = 0;
                 List<int> qfzList = new List<int>();
 
