@@ -1006,17 +1006,21 @@ namespace PDFQFZ.WPF.Services
                         for (int y = 0; y < tmp; y++)
                         {
                             int page = qfzList[startIndex + y];
-                            // V1.1.1.5：整页图片（扫描件/OCR件）自动回落章压字，否则章被图片盖住看不见
-                            bool underSeam = opt.StampUnderText && !PageCoveredByFullImage(pdfReader, page);
-                            if (opt.StampUnderText && !underSeam) underFallback = true;
-                            waterMarkContent = underSeam ? pdfStamper.GetUnderContent(page) : pdfStamper.GetOverContent(page);
+                            // V1.1.1.18：骑缝章**一律画在原文之上**，不再走 UNDER。
+                            // 原因：骑缝章贴着页面边缘（左/右/上/下），而"这一页有没有不透明覆盖物"无法可靠判定
+                            // （底图在 Form XObject 里、白色填充块、注释外观流、扫描件拼接……），一旦判错就整条骑缝章
+                            // 被盖掉，只剩页面图下沿以外的一小条——用户反馈"第一页看不到、第二页正常"正是这种页级差异。
+                            // 骑缝章本身位于页边，不存在需要衬底的场景；StampUnderText 时改用正片叠底，
+                            // 黑字在红章下依然清晰，视觉与"原文浮于章上"一致，且不依赖任何页面结构判定。
+                            if (opt.StampUnderText && !PageIsTextOnly(pdfReader, page)) underFallback = true;
+                            waterMarkContent = pdfStamper.GetOverContent(page);
                             // V1.1.1.8：衬底被整页图片拦截时不再裸回落「章压原文」——那正是用户反馈的
                             // 「公章盖住文字」的直接原因。改为叠加 Multiply 混合模式画章：
                             // 红章油墨与页面正片叠底，黑字在章身下仍清晰可见、白纸处呈红，
                             // 视觉等同真实盖章（文字保持矢量可选），且不依赖 PDF 内部结构。
                             // V1.1.1.14：Multiply 的开启挪到下面 xPos/yPos 算完之后（需要章框做遮挡判定）。
                             // V1.1.1.6 诊断：骑缝章层决策（StampUnderText=true 时期望 UNDER，被整页图片拦截时回落 OVER+Multiply）
-                            if (DiagEnabled) try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-SEAM] page=" + page + " StampUnderText=" + opt.StampUnderText + " → " + (underSeam ? "GetUnderContent(章在原文下)" : "GetOverContent(章压原文) + Multiply(字仍透出)") + Environment.NewLine, System.Text.Encoding.UTF8); } catch { }
+                            if (DiagEnabled) try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-SEAM] page=" + page + " StampUnderText=" + opt.StampUnderText + " → GetOverContent(章压原文)" + (opt.StampUnderText ? " + Multiply(字仍透出)" : "") + Environment.NewLine, System.Text.Encoding.UTF8); } catch { }
                             int rotation = pdfReader.GetPageRotation(page);
                             iTextSharp.text.Rectangle psize = pdfReader.GetPageSize(page);
                             bool rotLand = (rotation == 90 || rotation == 270);
@@ -1078,32 +1082,8 @@ namespace PDFQFZ.WPF.Services
                                 xPos = (pWidth - imageW) * opt.WzPercent / 100;
                                 yPos = 0;
                             }
-                            // V1.1.1.14：骑缝章同样按"章框是否压在页面图绘制框上"逐页复核——
-                            // 页面图只铺一部分时 underSeam 会误判，章被盖住后只剩一条。命中则改画上层 + Multiply。
-                            bool seamForceOver = false;
-                            // V1.1.1.15：非纯文字页（有图片/底块）一律改画上层 + Multiply，保证章不被页面内容盖住
-                            if (underSeam && !PageIsTextOnly(pdfReader, page))
-                            {
-                                seamForceOver = true;
-                                waterMarkContent = pdfStamper.GetOverContent(page);
-                                underFallback = true;
-                            }
-                            if (underSeam && rotation != 90 && rotation != 270)
-                            {
-                                var seamBox = new iTextSharp.text.Rectangle(xPos, yPos, xPos + imageW, yPos + imageH);
-                                var seamOpaque = new List<iTextSharp.text.Rectangle>();
-                                var seamMask = new List<iTextSharp.text.Rectangle>();
-                                CollectPageImageBoxes(pdfReader, page, seamOpaque, seamMask, null);
-                                seamOpaque.AddRange(seamMask);
-                                seamForceOver = seamForceOver || StampBoxHitByImage(seamOpaque, seamBox);
-                                if (seamForceOver)
-                                {
-                                    waterMarkContent = pdfStamper.GetOverContent(page);
-                                    underFallback = true;
-                                    if (DiagEnabled) try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wm_debug.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " [LAYER-SEAM-FIX] page=" + page + " 骑缝章框压在页面图上 → 改画 OVER+Multiply" + Environment.NewLine, System.Text.Encoding.UTF8); } catch { }
-                                }
-                            }
-                            bool seamBlend = opt.StampUnderText && (!underSeam || seamForceOver);
+                            // V1.1.1.18：骑缝章固定 OVER，原文浮于章上时用正片叠底让文字透出章身
+                            bool seamBlend = opt.StampUnderText;
                             if (seamBlend) ApplyMultiplyBlend(waterMarkContent);
                             image.SetAbsolutePosition(xPos, yPos);
                             waterMarkContent.AddImage(image);
